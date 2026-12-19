@@ -224,3 +224,502 @@ jobs:
           path: "cbom.cdx.json"
           if-no-files-found: ignore
           retention-days: 14
+
+  # Added by DevSecOps360 pipeline security review: OSV-Scanner
+  sca-osv-scanner:
+    name: "SCA (OSV-Scanner)"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: OSV-Scanner (SARIF report)
+        # OSV-Scanner exits non-zero whenever it finds a vulnerability of any severity; the security gate step
+        # decides pass or fail on severity instead.
+        continue-on-error: true
+        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+        with:
+          scan-args: |-
+            --recursive
+            --format=sarif
+            --output=osv-results.sarif
+            ./
+      - name: OSV-Scanner (JSON report for the security gate)
+        continue-on-error: true
+        uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+        with:
+          scan-args: |-
+            --recursive
+            --format=json
+            --output=osv-results.json
+            ./
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: "sca-osv-scanner-reports"
+          path: |
+            osv-results.sarif
+            osv-results.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Upload SARIF to GitHub code scanning
+        if: always() && hashFiles('osv-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: "osv-results.sarif"
+          category: "sca-osv-scanner"
+      - name: Security gate (fail on high or critical findings)
+        id: security-gate-osv-scanner
+        if: ${{ !cancelled() }}
+        shell: python3 {0}
+        working-directory: ${{ github.workspace }}
+        env:
+          GATE_TOOL: "OSV-Scanner"
+          GATE_REPORT: "osv-results.json"
+          GATE_RULE: "vulnerabilities with a CVSS score of 7.0 or higher (high or critical)"
+          GATE_MISSING_REPORT: "fail"
+        run: |
+          # DevSecOps360 security gate: reads the scanner's report, prints every high or critical finding and fails the job.
+          import json
+          import os
+          import sys
+
+          TOOL = os.environ.get("GATE_TOOL", "Security scan")
+          REPORT = os.environ.get("GATE_REPORT", "")
+          RULE = os.environ.get("GATE_RULE", "high or critical findings")
+          BLOCKING = ("CRITICAL", "HIGH")
+          ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+          WORKSPACE = os.environ.get("GITHUB_WORKSPACE", "").rstrip("/")
+          findings = []
+
+
+          def relative(path):
+              p = str(path or "")
+              for prefix in ("file://", WORKSPACE + "/" if WORKSPACE else "", "/github/workspace/", "./"):
+                  if prefix and p.startswith(prefix):
+                      p = p[len(prefix):]
+              return p
+
+
+          def add(severity, rule, path, line, message):
+              if isinstance(severity, dict):
+                  severity = severity.get("name")
+              try:
+                  line = int(line) if line else None
+              except (TypeError, ValueError):
+                  line = None
+              findings.append({
+                  "severity": str(severity or "UNKNOWN").upper(),
+                  "rule": str(rule or "-"),
+                  "path": relative(path),
+                  "line": line if line and line > 0 else None,
+                  "message": " ".join(str(message or "").split())[:300],
+              })
+
+
+          def esc(value, prop=False):
+              v = str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              return v.replace(":", "%3A").replace(",", "%2C") if prop else v
+
+
+          def cell(value):
+              return str(value).replace("|", "\\|").replace("`", "'")
+
+
+          def summary(text):
+              target = os.environ.get("GITHUB_STEP_SUMMARY")
+              if target:
+                  with open(target, "a", encoding="utf-8") as fh:
+                      fh.write(text + "\n\n")
+
+
+          def fail_closed(why):
+              print(f"::error title={esc(TOOL + ' security gate', True)}::{esc(why)}")
+              summary(f"### {TOOL}: security gate failed\n\n{why}")
+              sys.exit(1)
+
+
+          if not os.path.isfile(REPORT):
+              if os.environ.get("GATE_MISSING_REPORT") == "pass":
+                  print(f"{TOOL} wrote no report ({REPORT}): there was nothing to scan.")
+                  summary(f"### {TOOL}: nothing to scan\n\nNo report was written, so there are no findings to check.")
+                  sys.exit(0)
+              fail_closed(f"{TOOL} did not write {REPORT}, so its result cannot be checked. The gate fails closed.")
+          try:
+              with open(REPORT, encoding="utf-8") as fh:
+                  data = json.load(fh)
+          except ValueError as ex:
+              fail_closed(f"{REPORT} is not valid JSON ({ex}). The gate fails closed.")
+
+          # OSV-Scanner JSON: results[].packages[].groups[].max_severity is the highest CVSS score of the group.
+          for src in data.get("results") or []:
+              path = (src.get("source") or {}).get("path")
+              for pkg in src.get("packages") or []:
+                  p = pkg.get("package") or {}
+                  for g in pkg.get("groups") or []:
+                      raw = g.get("max_severity") or ""
+                      try:
+                          score = float(raw)
+                      except ValueError:
+                          score = None
+                      if score is None:
+                          sev = "UNKNOWN"
+                      else:
+                          sev = "CRITICAL" if score >= 9 else "HIGH" if score >= 7 else "MEDIUM" if score >= 4 else "LOW"
+                      add(sev, ", ".join(g.get("ids") or []), path, None,
+                          f"{p.get('name')} {p.get('version')} ({p.get('ecosystem')}), CVSS {raw or 'not rated'}")
+
+          counts = {}
+          for f in findings:
+              counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+          overview = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items(), key=lambda kv: ORDER.get(kv[0], 9)))
+          overview = overview or "no findings"
+          blocking = sorted((f for f in findings if f["severity"] in BLOCKING), key=lambda f: ORDER[f["severity"]])
+          print(f"{TOOL} findings: {overview}.")
+          print(f"Gate: fails on {RULE}.")
+          if not blocking:
+              print("Security gate passed: no high or critical findings.")
+              summary(f"### {TOOL}: security gate passed\n\nFindings: {overview}. Nothing high or critical.")
+              sys.exit(0)
+
+          print(f"Security gate FAILED: {len(blocking)} high or critical finding(s). The pipeline stops here.")
+          rows = [f"### {TOOL}: security gate failed", "",
+                  f"**{len(blocking)} high or critical finding(s)** stop this pipeline. Gate: {RULE}. All findings: {overview}.",
+                  "", "| Severity | Rule | Location | Details |", "| --- | --- | --- | --- |"]
+          for i, f in enumerate(blocking):
+              where = f["path"] + (f":{f['line']}" if f["line"] else "")
+              print(f"  [{f['severity']}] {f['rule']}  {where}  {f['message']}")
+              if i < 200:
+                  rows.append(f"| {f['severity']} | {cell(f['rule'])} | {cell(where)} | {cell(f['message'])} |")
+              if i < 50:
+                  props = "title=" + esc(f"{TOOL} {f['severity']}: {f['rule']}", True)
+                  if f["path"] and os.path.isfile(f["path"]):
+                      props = "file=" + esc(f["path"], True) + (f",line={f['line']}" if f["line"] else "") + "," + props
+                  print(f"::error {props}::{esc(f['message'] or f['rule'])}")
+          if len(blocking) > 200:
+              rows.append(f"\n{len(blocking) - 200} more finding(s) are listed in the job log and the report artifact.")
+          summary("\n".join(rows))
+          sys.exit(1)
+
+  # Added by DevSecOps360 pipeline security review: Checkov
+  iac-checkov:
+    name: "IaC (Checkov)"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Checkov scan
+        # soft_fail keeps this step green; the security gate step decides pass or fail on severity.
+        uses: bridgecrewio/checkov-action@fbad74212186c2f7e34d7c9ca11520926da12d14 # v12.3150.0
+        with:
+          directory: .
+          soft_fail: true
+          output_format: cli,sarif,json
+          output_file_path: console,checkov.sarif,checkov.json
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: "iac-checkov-reports"
+          path: |
+            checkov.sarif
+            checkov.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Upload SARIF to GitHub code scanning
+        if: always() && hashFiles('checkov.sarif') != ''
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: "checkov.sarif"
+          category: "iac-checkov"
+      - name: Security gate (fail on high or critical findings)
+        id: security-gate-checkov
+        if: ${{ !cancelled() }}
+        shell: python3 {0}
+        working-directory: ${{ github.workspace }}
+        env:
+          GATE_TOOL: "Checkov"
+          GATE_REPORT: "checkov.json"
+          GATE_RULE: "failed checks rated HIGH or CRITICAL (Checkov rates checks only with a Prisma Cloud API key)"
+          GATE_MISSING_REPORT: "pass"
+        run: |
+          # DevSecOps360 security gate: reads the scanner's report, prints every high or critical finding and fails the job.
+          import json
+          import os
+          import sys
+
+          TOOL = os.environ.get("GATE_TOOL", "Security scan")
+          REPORT = os.environ.get("GATE_REPORT", "")
+          RULE = os.environ.get("GATE_RULE", "high or critical findings")
+          BLOCKING = ("CRITICAL", "HIGH")
+          ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+          WORKSPACE = os.environ.get("GITHUB_WORKSPACE", "").rstrip("/")
+          findings = []
+
+
+          def relative(path):
+              p = str(path or "")
+              for prefix in ("file://", WORKSPACE + "/" if WORKSPACE else "", "/github/workspace/", "./"):
+                  if prefix and p.startswith(prefix):
+                      p = p[len(prefix):]
+              return p
+
+
+          def add(severity, rule, path, line, message):
+              if isinstance(severity, dict):
+                  severity = severity.get("name")
+              try:
+                  line = int(line) if line else None
+              except (TypeError, ValueError):
+                  line = None
+              findings.append({
+                  "severity": str(severity or "UNKNOWN").upper(),
+                  "rule": str(rule or "-"),
+                  "path": relative(path),
+                  "line": line if line and line > 0 else None,
+                  "message": " ".join(str(message or "").split())[:300],
+              })
+
+
+          def esc(value, prop=False):
+              v = str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              return v.replace(":", "%3A").replace(",", "%2C") if prop else v
+
+
+          def cell(value):
+              return str(value).replace("|", "\\|").replace("`", "'")
+
+
+          def summary(text):
+              target = os.environ.get("GITHUB_STEP_SUMMARY")
+              if target:
+                  with open(target, "a", encoding="utf-8") as fh:
+                      fh.write(text + "\n\n")
+
+
+          def fail_closed(why):
+              print(f"::error title={esc(TOOL + ' security gate', True)}::{esc(why)}")
+              summary(f"### {TOOL}: security gate failed\n\n{why}")
+              sys.exit(1)
+
+
+          if not os.path.isfile(REPORT):
+              if os.environ.get("GATE_MISSING_REPORT") == "pass":
+                  print(f"{TOOL} wrote no report ({REPORT}): there was nothing to scan.")
+                  summary(f"### {TOOL}: nothing to scan\n\nNo report was written, so there are no findings to check.")
+                  sys.exit(0)
+              fail_closed(f"{TOOL} did not write {REPORT}, so its result cannot be checked. The gate fails closed.")
+          try:
+              with open(REPORT, encoding="utf-8") as fh:
+                  data = json.load(fh)
+          except ValueError as ex:
+              fail_closed(f"{REPORT} is not valid JSON ({ex}). The gate fails closed.")
+
+          # Checkov JSON: one report (or a list, one per framework); results.failed_checks[].severity is null unless
+          # Checkov runs with a Prisma Cloud API key, so unrated findings are listed but cannot be gated.
+          for rep in data if isinstance(data, list) else [data]:
+              for c in ((rep or {}).get("results") or {}).get("failed_checks") or []:
+                  lines = c.get("file_line_range") or [None]
+                  add(c.get("severity") or "UNRATED", c.get("check_id"), str(c.get("file_path") or "").lstrip("/"), lines[0],
+                      f"{c.get('check_name')} ({c.get('resource')})")
+          unrated = sum(1 for f in findings if f["severity"] == "UNRATED")
+          if unrated:
+              print(f"::warning title=Checkov findings without severity::{unrated} failed check(s) have no severity. Checkov "
+                    "rates checks only with a Prisma Cloud API key, so they are reported but do not stop the pipeline.")
+
+          counts = {}
+          for f in findings:
+              counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+          overview = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items(), key=lambda kv: ORDER.get(kv[0], 9)))
+          overview = overview or "no findings"
+          blocking = sorted((f for f in findings if f["severity"] in BLOCKING), key=lambda f: ORDER[f["severity"]])
+          print(f"{TOOL} findings: {overview}.")
+          print(f"Gate: fails on {RULE}.")
+          if not blocking:
+              print("Security gate passed: no high or critical findings.")
+              summary(f"### {TOOL}: security gate passed\n\nFindings: {overview}. Nothing high or critical.")
+              sys.exit(0)
+
+          print(f"Security gate FAILED: {len(blocking)} high or critical finding(s). The pipeline stops here.")
+          rows = [f"### {TOOL}: security gate failed", "",
+                  f"**{len(blocking)} high or critical finding(s)** stop this pipeline. Gate: {RULE}. All findings: {overview}.",
+                  "", "| Severity | Rule | Location | Details |", "| --- | --- | --- | --- |"]
+          for i, f in enumerate(blocking):
+              where = f["path"] + (f":{f['line']}" if f["line"] else "")
+              print(f"  [{f['severity']}] {f['rule']}  {where}  {f['message']}")
+              if i < 200:
+                  rows.append(f"| {f['severity']} | {cell(f['rule'])} | {cell(where)} | {cell(f['message'])} |")
+              if i < 50:
+                  props = "title=" + esc(f"{TOOL} {f['severity']}: {f['rule']}", True)
+                  if f["path"] and os.path.isfile(f["path"]):
+                      props = "file=" + esc(f["path"], True) + (f",line={f['line']}" if f["line"] else "") + "," + props
+                  print(f"::error {props}::{esc(f['message'] or f['rule'])}")
+          if len(blocking) > 200:
+              rows.append(f"\n{len(blocking) - 200} more finding(s) are listed in the job log and the report artifact.")
+          summary("\n".join(rows))
+          sys.exit(1)
+
+  # Added by DevSecOps360 pipeline security review: Gitleaks (CLI)
+  secrets-gitleaks:
+    name: "Secret scanning (Gitleaks)"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: "0"
+      - name: Gitleaks scan
+        # Writes the redacted report; the security gate step fails on any leak.
+        run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git /repo --redact --report-format sarif --report-path /repo/gitleaks.sarif --exit-code 0
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: "secrets-gitleaks-reports"
+          path: "gitleaks.sarif"
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Upload SARIF to GitHub code scanning
+        if: always() && hashFiles('gitleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: "gitleaks.sarif"
+          category: "secrets-gitleaks"
+      - name: Security gate (fail on high or critical findings)
+        id: security-gate-gitleaks
+        if: ${{ !cancelled() }}
+        shell: python3 {0}
+        working-directory: ${{ github.workspace }}
+        env:
+          GATE_TOOL: "Gitleaks (CLI)"
+          GATE_REPORT: "gitleaks.sarif"
+          GATE_RULE: "any committed secret (each leak counts as CRITICAL)"
+          GATE_MISSING_REPORT: "fail"
+        run: |
+          # DevSecOps360 security gate: reads the scanner's report, prints every high or critical finding and fails the job.
+          import json
+          import os
+          import sys
+
+          TOOL = os.environ.get("GATE_TOOL", "Security scan")
+          REPORT = os.environ.get("GATE_REPORT", "")
+          RULE = os.environ.get("GATE_RULE", "high or critical findings")
+          BLOCKING = ("CRITICAL", "HIGH")
+          ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+          WORKSPACE = os.environ.get("GITHUB_WORKSPACE", "").rstrip("/")
+          findings = []
+
+
+          def relative(path):
+              p = str(path or "")
+              for prefix in ("file://", WORKSPACE + "/" if WORKSPACE else "", "/github/workspace/", "./"):
+                  if prefix and p.startswith(prefix):
+                      p = p[len(prefix):]
+              return p
+
+
+          def add(severity, rule, path, line, message):
+              if isinstance(severity, dict):
+                  severity = severity.get("name")
+              try:
+                  line = int(line) if line else None
+              except (TypeError, ValueError):
+                  line = None
+              findings.append({
+                  "severity": str(severity or "UNKNOWN").upper(),
+                  "rule": str(rule or "-"),
+                  "path": relative(path),
+                  "line": line if line and line > 0 else None,
+                  "message": " ".join(str(message or "").split())[:300],
+              })
+
+
+          def esc(value, prop=False):
+              v = str(value).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              return v.replace(":", "%3A").replace(",", "%2C") if prop else v
+
+
+          def cell(value):
+              return str(value).replace("|", "\\|").replace("`", "'")
+
+
+          def summary(text):
+              target = os.environ.get("GITHUB_STEP_SUMMARY")
+              if target:
+                  with open(target, "a", encoding="utf-8") as fh:
+                      fh.write(text + "\n\n")
+
+
+          def fail_closed(why):
+              print(f"::error title={esc(TOOL + ' security gate', True)}::{esc(why)}")
+              summary(f"### {TOOL}: security gate failed\n\n{why}")
+              sys.exit(1)
+
+
+          if not os.path.isfile(REPORT):
+              if os.environ.get("GATE_MISSING_REPORT") == "pass":
+                  print(f"{TOOL} wrote no report ({REPORT}): there was nothing to scan.")
+                  summary(f"### {TOOL}: nothing to scan\n\nNo report was written, so there are no findings to check.")
+                  sys.exit(0)
+              fail_closed(f"{TOOL} did not write {REPORT}, so its result cannot be checked. The gate fails closed.")
+          try:
+              with open(REPORT, encoding="utf-8") as fh:
+                  data = json.load(fh)
+          except ValueError as ex:
+              fail_closed(f"{REPORT} is not valid JSON ({ex}). The gate fails closed.")
+
+          # Secret scanner SARIF: every result is a committed secret and is treated as CRITICAL.
+          for run in data.get("runs") or []:
+              for r in run.get("results") or []:
+                  loc = ((r.get("locations") or [{}])[0] or {}).get("physicalLocation") or {}
+                  add("CRITICAL", r.get("ruleId"), (loc.get("artifactLocation") or {}).get("uri"),
+                      (loc.get("region") or {}).get("startLine"),
+                      "Secret committed to the repository: " + str((r.get("message") or {}).get("text") or ""))
+
+          counts = {}
+          for f in findings:
+              counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+          overview = ", ".join(f"{k}: {v}" for k, v in sorted(counts.items(), key=lambda kv: ORDER.get(kv[0], 9)))
+          overview = overview or "no findings"
+          blocking = sorted((f for f in findings if f["severity"] in BLOCKING), key=lambda f: ORDER[f["severity"]])
+          print(f"{TOOL} findings: {overview}.")
+          print(f"Gate: fails on {RULE}.")
+          if not blocking:
+              print("Security gate passed: no high or critical findings.")
+              summary(f"### {TOOL}: security gate passed\n\nFindings: {overview}. Nothing high or critical.")
+              sys.exit(0)
+
+          print(f"Security gate FAILED: {len(blocking)} high or critical finding(s). The pipeline stops here.")
+          rows = [f"### {TOOL}: security gate failed", "",
+                  f"**{len(blocking)} high or critical finding(s)** stop this pipeline. Gate: {RULE}. All findings: {overview}.",
+                  "", "| Severity | Rule | Location | Details |", "| --- | --- | --- | --- |"]
+          for i, f in enumerate(blocking):
+              where = f["path"] + (f":{f['line']}" if f["line"] else "")
+              print(f"  [{f['severity']}] {f['rule']}  {where}  {f['message']}")
+              if i < 200:
+                  rows.append(f"| {f['severity']} | {cell(f['rule'])} | {cell(where)} | {cell(f['message'])} |")
+              if i < 50:
+                  props = "title=" + esc(f"{TOOL} {f['severity']}: {f['rule']}", True)
+                  if f["path"] and os.path.isfile(f["path"]):
+                      props = "file=" + esc(f["path"], True) + (f",line={f['line']}" if f["line"] else "") + "," + props
+                  print(f"::error {props}::{esc(f['message'] or f['rule'])}")
+          if len(blocking) > 200:
+              rows.append(f"\n{len(blocking) - 200} more finding(s) are listed in the job log and the report artifact.")
+          summary("\n".join(rows))
+          sys.exit(1)
