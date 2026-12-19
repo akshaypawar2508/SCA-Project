@@ -31,7 +31,13 @@ app.post('/create', async (req, res) => {
   const tempFilePath = path.join(__dirname, 'temp', adjTitle + '.txt');
   const finalFilePath = path.join(__dirname, 'feedback', adjTitle + '.txt');
 
-  await fs.writeFile(tempFilePath, content);
+--- a/server.js
++++ b/server.js
+@@
+-await fs.writeFile(tempFilePath, content);
++const safeBase = path.resolve(__dirname, 'uploads');
++const safePath = path.join(safeBase, path.basename(tempFilePath));
++await fs.writeFile(safePath, content);
   exists(finalFilePath, async (exists) => {
     if (exists) {
       res.redirect('/exists');
